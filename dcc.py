@@ -23,7 +23,7 @@ from dex2c.util import (
     is_synthetic_method,
     is_native_method,
 )
-from subprocess import check_call, STDOUT, run, CalledProcessError
+from subprocess import check_call, PIPE, STDOUT, run, CalledProcessError
 from random import choice
 from string import ascii_letters, digits
 from shutil import copy, move, make_archive, rmtree, copytree
@@ -204,15 +204,23 @@ def change_max_sdk(command=list(), max_sdk="33", update_existing=True):
 # n
 def zipalign(input_apk, output_apk):
     Logger.info(f"Zipaligning {input_apk} -> {output_apk}")
+    command = ["zipalign"]
 
-    command = [
-        "zipalign",
-        "-p",
-        "-f",
-        "16",
-        input_apk,
-        output_apk,
-    ]
+    def _new_zipalign():
+        try:
+            result = run(command, input="", stderr=PIPE, text=True)
+            return "-P <pagesize_kb>" in result.stderr
+        except (CalledProcessError, FileNotFoundError):
+            return False
+
+    if _new_zipalign():
+        Logger.info("Using latest zipalign (-P 16)")
+        command.extend(["-P", "16", "-f", "4"])
+    else:
+        Logger.info("Using legacy zipalign (-p)")
+        command.extend(["-p", "-f", "4"])
+
+    command.extend([input_apk, output_apk])
 
     try:
         check_call(command, stderr=STDOUT)
@@ -329,7 +337,7 @@ def auto_vm(filename):
 
 
 class MethodFilter(object):
-    def __init__(self, configure, vm):
+    def __init__(self, rules, vm):
         self._compile_filters = []
         self._keep_filters = []
         self._compile_full_match = set()
@@ -338,29 +346,22 @@ class MethodFilter(object):
         self.native_methods = set()
         self.annotated_methods = set()
 
-        self._load_filter_configure(configure)
+        self._load_filter_rules(rules)
         self._init_conflict_methods(vm)
         self._init_native_methods(vm)
         self._init_annotation_methods(vm)
 
-    def _load_filter_configure(self, configure):
-        if not path.exists(configure):
-            return
-
-        with open(configure) as fp:
-            for line in fp:
-                line = line.strip()
-                if not line or line[0] == "#":
-                    continue
-
-                if line[0] == "!":
-                    line = line[1:].strip()
-                    self._keep_filters.append(re.compile(line))
-                elif line[0] == "=":
-                    line = line[1:].strip()
-                    self._compile_full_match.add(line)
-                else:
-                    self._compile_filters.append(re.compile(line))
+    def _load_filter_rules(self, rules):
+        for line in rules:
+            line = line.strip()
+            if line[0] == "!":
+                line = line[1:].strip()
+                self._keep_filters.append(re.compile(line))
+            elif line[0] == "=":
+                line = line[1:].strip()
+                self._compile_full_match.add(line)
+            else:
+                self._compile_filters.append(re.compile(line))
 
     def _init_conflict_methods(self, vm):
         all_methods = {}
@@ -477,7 +478,7 @@ def copy_compiled_libs(project_dir, decompiled_dir, lib_dir):
     if not path.exists(compiled_libs_dir):
         return
 
-    android_mk_filename = "project/jni/Android.mk"
+    android_mk_filename = path.join(project_dir, "jni", "Android.mk")
     local_module_value = ""
     with open(android_mk_filename, "r") as android_mk_file:
         for line in android_mk_file:
@@ -487,7 +488,7 @@ def copy_compiled_libs(project_dir, decompiled_dir, lib_dir):
                 break
 
     if not local_module_value:
-        raise Exception("LOCAL_MODULE not found in project/jni/Android.mk")
+        raise Exception(f"LOCAL_MODULE not found in {android_mk_filename}")
 
     lib_filename = "lib" + local_module_value + ".so"
 
@@ -690,7 +691,33 @@ def archive_compiled_code(project_dir):
     return outfile
 
 
-def compile_dex(apkfile, filtercfg, obfus, dynamic_register):
+def compile_dex(apkfile, filtercfg, obfus, dynamic_register, allow_global):
+    parsed_rules = []
+
+    with open(filtercfg, "r", encoding="utf-8") as fp:
+        for line in fp:
+            rule = line.strip()
+            if not rule or rule.startswith("#"):
+                continue
+
+            if rule == ".*" and not allow_global:
+                Logger.error(
+                    "Global catch-all rule (.*) detected\n" +
+                    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n" +
+                    "A global wildcard \033[33m(.*)\033[0m will likely break your build.\n" +
+                    "Converting all classes to native code is highly unstable and not recommended because:\n\n" +
+                    "  1. \033[1mIt hits Android internals:\033[0m Some system classes cannot be converted.\n" +
+                    "  2. \033[1mRuntime crashes:\033[0m System-level logic may fail when wrapped in JNI.\n\n" +
+                    "\033[1mSuggested Fix:\033[0m Targeted conversion is safer and more reliable. Example:\n" +
+                    "  \033[32m- com/some/package/.*;.*\033[0m\n\n" +
+                    "If you really need to process everything, bypass this check with:\n" +
+                    "  \033[33m--allow-global\033[0m\n" +
+                    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                )
+                return {}, {}, []
+
+            parsed_rules.append(rule)
+
     dex_files = auto_vm(apkfile)
     dex_analysis = analysis.Analysis()
 
@@ -702,7 +729,7 @@ def compile_dex(apkfile, filtercfg, obfus, dynamic_register):
         dex_analysis.add(dex)
 
     for dex in dex_files:
-        method_filter = MethodFilter(filtercfg, dex)
+        method_filter = MethodFilter(parsed_rules, dex)
 
         compiler = Dex2C(dex, dex_analysis, obfus, dynamic_register)
 
@@ -788,33 +815,8 @@ def get_application_class_file(decompiled_dir, smali_folders, application_name):
                 return filePath
 
     return ""
-
-
 # n
-def backup_jni_project_folder():
-    Logger.info("Backing up jni folder")
-
-    src_path = path.join("project", "jni")
-    dest_path = make_temp_dir("jni-")
-
-    copytree(src_path, dest_path, dirs_exist_ok=True)
-    return dest_path
-
-
-# n
-def restore_jni_project_folder(src_path):
-    Logger.info("Restoring jni folder")
-
-    dest_path = path.join("project", "jni")
-
-    if path.exists(dest_path) and path.isdir(dest_path):
-        rmtree(dest_path)
-
-    copytree(src_path, dest_path)
-
-
-# n
-def adjust_application_mk(apkfile):
+def adjust_application_mk(apkfile, project_dir):
     Logger.info("Adjusting Application.mk file using available abis from apk")
 
     supported_abis = {"armeabi-v7a", "arm64-v8a", "x86_64", "x86"}
@@ -849,7 +851,7 @@ def adjust_application_mk(apkfile):
             )
             return
 
-        application_mk_path = "project/jni/Application.mk"
+        application_mk_path = path.join(project_dir, "jni", "Application.mk")
         temp_application_mk_path = make_temp_file("-application.mk")
 
         with open(application_mk_path, "r") as application_mk_file:
@@ -940,11 +942,12 @@ def dcc_main(
     filtercfg,
     custom_loader,
     outapk,
+    project_dir,
     do_compile=True,
-    project_dir=None,
     source_archive="project-source.zip",
     dynamic_register=False,
     disable_signing=False,
+    allow_global=False,
     enable_ollvm=False,
     ollvm_flags="",
     lib_dir="lib",
@@ -963,21 +966,21 @@ def dcc_main(
     # If OLLVM is enabled, add ollvm CFLAGS
     if enable_ollvm:
         Logger.warning("You've enabled ollvm flag, make sure your NDK supports it!")
-        # ollvm_cflags = f"LOCAL_CFLAGS := {ollvm_flags}\n"
         ollvm_cppflags = f"LOCAL_CPPFLAGS := {ollvm_flags}\n"
 
-        with open("project/jni/Android.mk", "r+") as file:
+        android_mk_path = path.join(project_dir, "jni", "Android.mk")
+        with open(android_mk_path, "r+") as file:
             lines = file.readlines()
             for index, line in enumerate(lines):
                 if "LOCAL_LDLIBS    := -llog" in line:
-                    # lines.insert(index + 1, ollvm_cflags)
                     lines.insert(index + 1, ollvm_cppflags)
                     break
             file.seek(0)
             file.writelines(lines)
 
     # Modify the dex2c file to use the custom loader path for integrity check
-    with open("project/jni/nc/Dex2C.cpp", "r") as file:
+    dex2c_cpp_path = path.join(project_dir, "jni", "nc", "Dex2C.cpp")
+    with open(dex2c_cpp_path, "r") as file:
         dex2c_file_data = file.read()
 
     dex2c_file_data = dex2c_file_data.replace(
@@ -988,15 +991,15 @@ def dcc_main(
         "Java_dex2c_loader_DccApplication", "Java_" + custom_loader.replace(".", "_")
     )
 
-    with open("project/jni/nc/Dex2C.cpp", "w") as file:
+    with open(dex2c_cpp_path, "w") as file:
         file.write(dex2c_file_data)
 
     if not IGNORE_APP_LIB_ABIS:
-        adjust_application_mk(apkfile)
+        adjust_application_mk(apkfile, project_dir)
 
     # Convert dex to cpp
     compiled_methods, method_prototypes, errors = compile_dex(
-        apkfile, filtercfg, obfus, dynamic_register
+        apkfile, filtercfg, obfus, dynamic_register, allow_global
     )
 
     if errors:
@@ -1008,19 +1011,11 @@ def dcc_main(
         Logger.info("No methods compiled! Check your filter file.")
         return
 
-    if project_dir:
-        if not path.exists(project_dir):
-            copytree("project", project_dir)
-        write_compiled_methods(project_dir, compiled_methods)
-    else:
-        project_dir = make_temp_dir("dcc-project-")
-        rmtree(project_dir)
-        copytree("project", project_dir)
-        write_compiled_methods(project_dir, compiled_methods)
+    write_compiled_methods(project_dir, compiled_methods)
 
-        if not do_compile:
-            src_zip = archive_compiled_code(project_dir)
-            move(src_zip, source_archive)
+    if not do_compile:
+        src_zip = archive_compiled_code(project_dir)
+        move(src_zip, source_archive)
 
     if do_compile:
         if dynamic_register:
@@ -1034,7 +1029,7 @@ def dcc_main(
         native_compiled_dexes(decompiled_dir, compiled_methods)
         copy_compiled_libs(project_dir, decompiled_dir, lib_dir)
         smali_folders = get_smali_folders(decompiled_dir)
-        android_mk_file_path = "project/jni/Android.mk"
+        android_mk_file_path = path.join(project_dir, "jni", "Android.mk")
 
         local_module_value = None
         with open(android_mk_file_path, "r") as android_mk_file:
@@ -1045,7 +1040,7 @@ def dcc_main(
                     break
 
         if not local_module_value:
-            raise Exception("Invalid LOCAL_MODULE defined in project/jni/Android.mk")
+            raise Exception(f"Invalid LOCAL_MODULE defined in {android_mk_file_path}")
 
         temp_loader = None
         if lib_dir == "lib":
@@ -1322,6 +1317,11 @@ if __name__ == "__main__":
         default=False,
         help="Disable APK signing.",
     )
+    parser.add_argument(
+        "--allow-global",
+        action="store_true",
+        help="Allow global filter rules like '.*' (not recommended)",
+    )
 
     args = vars(parser.parse_args())
     input_apk = args["input"]
@@ -1336,6 +1336,7 @@ if __name__ == "__main__":
     source_archive = args["project_archive"]
     dynamic_register = args["dynamic_register"]
     disable_signing = args["disable_signing"]
+    allow_global = args["allow_global"]
     enable_ollvm = False
     ollvm_flags = ""
 
@@ -1377,8 +1378,13 @@ if __name__ == "__main__":
     # Must be invoked first before invoking any other method
     create_tmp_directory()
 
-    # Backing up jni folder because modifications will be made in runtime
-    backup_jni_folder_path = backup_jni_project_folder()
+    if project_dir:
+        if not path.exists(project_dir):
+            copytree("project", project_dir)
+    else:
+        project_dir = make_temp_dir("dcc-project-")
+        rmtree(project_dir)
+        copytree("project", project_dir)
 
     try:
         dcc_main(
@@ -1387,11 +1393,12 @@ if __name__ == "__main__":
             filtercfg,
             custom_loader,
             out_apk,
-            do_compile,
             project_dir,
+            do_compile,
             source_archive,
             dynamic_register,
             disable_signing,
+            allow_global,
             enable_ollvm,
             ollvm_flags,
             lib_dir,
@@ -1400,6 +1407,4 @@ if __name__ == "__main__":
         Logger.error("Compile %s failed!" % input_apk, exc_info=True)
         print(f"{str(e)}")
     finally:
-        # n
-        restore_jni_project_folder(backup_jni_folder_path)
         clean_tmp_directory()
